@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
+#[cfg(target_os = "windows")]
+use winapi::um::winnt::HANDLE;
 
 /// Used to deal with Windows having case-insensitive environment variables.
 #[derive(Clone, Debug, PartialEq, PartialOrd)]
@@ -201,6 +203,8 @@ pub struct CommandBuilder {
     #[cfg(unix)]
     pub(crate) umask: Option<libc::mode_t>,
     controlling_tty: bool,
+    #[cfg(target_os = "windows")]
+    user_token: Option<HANDLE>,
 }
 
 impl CommandBuilder {
@@ -214,6 +218,8 @@ impl CommandBuilder {
             #[cfg(unix)]
             umask: None,
             controlling_tty: true,
+            #[cfg(target_os = "windows")]
+            user_token: None,
         }
     }
 
@@ -226,6 +232,8 @@ impl CommandBuilder {
             #[cfg(unix)]
             umask: None,
             controlling_tty: true,
+            #[cfg(target_os = "windows")]
+            user_token: None,
         }
     }
 
@@ -253,6 +261,8 @@ impl CommandBuilder {
             #[cfg(unix)]
             umask: None,
             controlling_tty: true,
+            #[cfg(target_os = "windows")]
+            user_token: None,
         }
     }
 
@@ -394,6 +404,19 @@ impl CommandBuilder {
             strs.push(s);
         }
         Ok(shell_words::join(strs))
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl CommandBuilder {
+    /// Set the user token to use when spawning this command.
+    /// This is used to spawn commands as a different user on Windows.
+    pub fn set_user_token(&mut self, token: HANDLE) {
+        self.user_token = Some(token);
+    }
+
+    pub fn get_user_token(&self) -> Option<HANDLE> {
+        self.user_token
     }
 }
 

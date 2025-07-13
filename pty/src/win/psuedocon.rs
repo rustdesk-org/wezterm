@@ -13,9 +13,13 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::{mem, ptr};
 use winapi::shared::minwindef::DWORD;
+use winapi::shared::minwindef::TRUE;
 use winapi::shared::winerror::{HRESULT, S_OK};
 use winapi::um::handleapi::*;
 use winapi::um::processthreadsapi::*;
+use winapi::um::userenv::{
+    CreateEnvironmentBlock, DestroyEnvironmentBlock, GetUserProfileDirectoryW,
+};
 use winapi::um::winbase::{
     CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, STARTF_USESTDHANDLES, STARTUPINFOEXW,
 };
@@ -29,6 +33,9 @@ pub const PSEUDOCONSOLE_WIN32_INPUT_MODE: DWORD = 0x4;
 #[allow(dead_code)]
 pub const PSEUDOCONSOLE_PASSTHROUGH_MODE: DWORD = 0x8;
 
+const UNSUPPORTED_MSG: &str =
+    "this system does not support conpty.  Windows 10 October 2018 or newer is required";
+
 shared_library!(ConPtyFuncs,
     pub fn CreatePseudoConsole(
         size: COORD,
@@ -41,25 +48,31 @@ shared_library!(ConPtyFuncs,
     pub fn ClosePseudoConsole(hpc: HPCON),
 );
 
-fn load_conpty() -> ConPtyFuncs {
+fn load_conpty() -> Result<ConPtyFuncs, shared_library::LoadingError> {
     // If the kernel doesn't export these functions then their system is
     // too old and we cannot run.
-    let kernel = ConPtyFuncs::open(Path::new("kernel32.dll")).expect(
-        "this system does not support conpty.  Windows 10 October 2018 or newer is required",
-    );
+    let kernel = ConPtyFuncs::open(Path::new("kernel32.dll"))?;
 
     // We prefer to use a sideloaded conpty.dll and openconsole.exe host deployed
     // alongside the application.  We check for this after checking for kernel
     // support so that we don't try to proceed and do something crazy.
     if let Ok(sideloaded) = ConPtyFuncs::open(Path::new("conpty.dll")) {
-        sideloaded
+        Ok(sideloaded)
     } else {
-        kernel
+        Ok(kernel)
     }
 }
 
 lazy_static! {
-    static ref CONPTY: ConPtyFuncs = load_conpty();
+    static ref CONPTY: Result<ConPtyFuncs, shared_library::LoadingError> = load_conpty();
+}
+
+
+pub fn check_support() -> Result<(), Error> {
+    if CONPTY.is_err() {
+        bail!(UNSUPPORTED_MSG);
+    }
+    Ok(())
 }
 
 pub struct PsuedoCon {
@@ -71,15 +84,23 @@ unsafe impl Sync for PsuedoCon {}
 
 impl Drop for PsuedoCon {
     fn drop(&mut self) {
-        unsafe { (CONPTY.ClosePseudoConsole)(self.con) };
+        if let Ok(ref funcs) = *CONPTY {
+            if self.con != INVALID_HANDLE_VALUE {
+                unsafe { (funcs.ClosePseudoConsole)(self.con) };
+            }
+        }
     }
 }
 
 impl PsuedoCon {
     pub fn new(size: COORD, input: FileDescriptor, output: FileDescriptor) -> Result<Self, Error> {
+        let conpty = match *CONPTY {
+            Ok(ref funcs) => funcs,
+            Err(_) => bail!(UNSUPPORTED_MSG),
+        };
         let mut con: HPCON = INVALID_HANDLE_VALUE;
         let result = unsafe {
-            (CONPTY.CreatePseudoConsole)(
+            (conpty.CreatePseudoConsole)(
                 size,
                 input.as_raw_handle() as _,
                 output.as_raw_handle() as _,
@@ -96,7 +117,11 @@ impl PsuedoCon {
     }
 
     pub fn resize(&self, size: COORD) -> Result<(), Error> {
-        let result = unsafe { (CONPTY.ResizePseudoConsole)(self.con, size) };
+        let conpty = match *CONPTY {
+            Ok(ref funcs) => funcs,
+            Err(_) => bail!(UNSUPPORTED_MSG),
+        };
+        let result = unsafe { (conpty.ResizePseudoConsole)(self.con, size) };
         ensure!(
             result == S_OK,
             "failed to resize console to {}x{}: HRESULT: {}",
@@ -105,6 +130,25 @@ impl PsuedoCon {
             result
         );
         Ok(())
+    }
+
+    fn get_user_profile_dir(user_token: HANDLE) -> Option<Vec<u16>> {
+        let mut len = 0u32;
+        unsafe {
+            GetUserProfileDirectoryW(user_token, ptr::null_mut(), &mut len);
+        }
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; len as usize];
+        let ok = unsafe { GetUserProfileDirectoryW(user_token, buf.as_mut_ptr(), &mut len) };
+        if ok == 0 {
+            None
+        } else {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            buf.truncate(end);
+            Some(buf)
+        }
     }
 
     pub fn spawn_command(&self, cmd: CommandBuilder) -> anyhow::Result<WinChild> {
@@ -130,28 +174,62 @@ impl PsuedoCon {
         let (mut exe, mut cmdline) = cmd.cmdline()?;
         let cmd_os = OsString::from_wide(&cmdline);
 
-        let cwd = cmd.current_directory();
+        let cwd = if let Some(user_token) = cmd.get_user_token() {
+            Self::get_user_profile_dir(user_token).or_else(|| cmd.current_directory())
+        } else {
+            cmd.current_directory()
+        };
 
-        let res = unsafe {
-            CreateProcessW(
-                exe.as_mut_slice().as_mut_ptr(),
-                cmdline.as_mut_slice().as_mut_ptr(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                0,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-                cmd.environment_block().as_mut_slice().as_mut_ptr() as *mut _,
-                cwd.as_ref()
-                    .map(|c| c.as_slice().as_ptr())
-                    .unwrap_or(ptr::null()),
-                &mut si.StartupInfo,
-                &mut pi,
-            )
+        let creation_flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+        let res = if let Some(user_token) = cmd.get_user_token() {
+            let mut environment = std::ptr::null_mut();
+            unsafe {
+                CreateEnvironmentBlock(&mut environment, user_token, TRUE);
+                let r = CreateProcessAsUserW(
+                    user_token,
+                    exe.as_mut_slice().as_mut_ptr(),
+                    cmdline.as_mut_slice().as_mut_ptr(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                    creation_flags,
+                    environment as *mut _,
+                    cwd.as_ref()
+                        .map(|c| c.as_slice().as_ptr())
+                        .unwrap_or(ptr::null()),
+                    &mut si.StartupInfo,
+                    &mut pi,
+                );
+                DestroyEnvironmentBlock(environment);
+                r
+            }
+        } else {
+            unsafe {
+                CreateProcessW(
+                    exe.as_mut_slice().as_mut_ptr(),
+                    cmdline.as_mut_slice().as_mut_ptr(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                    creation_flags,
+                    cmd.environment_block().as_mut_slice().as_mut_ptr() as *mut _,
+                    cwd.as_ref()
+                        .map(|c| c.as_slice().as_ptr())
+                        .unwrap_or(ptr::null()),
+                    &mut si.StartupInfo,
+                    &mut pi,
+                )
+            }
         };
         if res == 0 {
             let err = IoError::last_os_error();
             let msg = format!(
-                "CreateProcessW `{:?}` in cwd `{:?}` failed: {}",
+                "{} `{:?}` in cwd `{:?}` failed: {}",
+                if cmd.get_user_token().is_some() {
+                    "CreateProcessAsUserW"
+                } else {
+                    "CreateProcessW"
+                },
                 cmd_os,
                 cwd.as_ref().map(|c| OsString::from_wide(c)),
                 err
