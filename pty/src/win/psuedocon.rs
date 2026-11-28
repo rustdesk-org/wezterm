@@ -4,7 +4,7 @@ use crate::win::procthreadattr::ProcThreadAttributeList;
 use anyhow::{bail, ensure, Error};
 use filedescriptor::{FileDescriptor, OwnedHandle};
 use lazy_static::lazy_static;
-use shared_library::shared_library;
+use shared_library::dynamic_library::DynamicLibrary;
 use std::ffi::OsString;
 use std::io::Error as IoError;
 use std::os::windows::ffi::OsStringExt;
@@ -36,17 +36,46 @@ pub const PSEUDOCONSOLE_PASSTHROUGH_MODE: DWORD = 0x8;
 const UNSUPPORTED_MSG: &str =
     "this system does not support conpty.  Windows 10 October 2018 or newer is required";
 
-shared_library!(ConPtyFuncs,
-    pub fn CreatePseudoConsole(
-        size: COORD,
-        hInput: HANDLE,
-        hOutput: HANDLE,
-        flags: DWORD,
-        hpc: *mut HPCON
-    ) -> HRESULT,
-    pub fn ResizePseudoConsole(hpc: HPCON, size: COORD) -> HRESULT,
-    pub fn ClosePseudoConsole(hpc: HPCON),
-);
+// These are WINAPI (stdcall). `shared_library!` would type them `extern "C"`,
+// which corrupts the stack on 32-bit x86.
+type CreatePseudoConsoleFn =
+    unsafe extern "system" fn(COORD, HANDLE, HANDLE, DWORD, *mut HPCON) -> HRESULT;
+type ResizePseudoConsoleFn = unsafe extern "system" fn(HPCON, COORD) -> HRESULT;
+type ClosePseudoConsoleFn = unsafe extern "system" fn(HPCON);
+
+#[allow(non_snake_case)]
+struct ConPtyFuncs {
+    _library_guard: DynamicLibrary,
+    CreatePseudoConsole: CreatePseudoConsoleFn,
+    ResizePseudoConsole: ResizePseudoConsoleFn,
+    ClosePseudoConsole: ClosePseudoConsoleFn,
+}
+
+impl ConPtyFuncs {
+    fn open(path: &Path) -> Result<Self, shared_library::LoadingError> {
+        let lib = DynamicLibrary::open(Some(path))
+            .map_err(|descr| shared_library::LoadingError::LibraryNotFound { descr })?;
+        unsafe {
+            let create = Self::symbol(&lib, "CreatePseudoConsole")?;
+            let resize = Self::symbol(&lib, "ResizePseudoConsole")?;
+            let close = Self::symbol(&lib, "ClosePseudoConsole")?;
+            Ok(Self {
+                CreatePseudoConsole: mem::transmute::<*mut (), CreatePseudoConsoleFn>(create),
+                ResizePseudoConsole: mem::transmute::<*mut (), ResizePseudoConsoleFn>(resize),
+                ClosePseudoConsole: mem::transmute::<*mut (), ClosePseudoConsoleFn>(close),
+                _library_guard: lib,
+            })
+        }
+    }
+
+    unsafe fn symbol(
+        lib: &DynamicLibrary,
+        name: &'static str,
+    ) -> Result<*mut (), shared_library::LoadingError> {
+        lib.symbol::<()>(name)
+            .map_err(|_| shared_library::LoadingError::SymbolNotFound { symbol: name })
+    }
+}
 
 fn load_conpty() -> Result<ConPtyFuncs, shared_library::LoadingError> {
     // If the kernel doesn't export these functions then their system is
